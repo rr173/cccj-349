@@ -1,0 +1,194 @@
+"""SQLite 持久化层。
+
+单进程内使用一个共享连接 + 一把可重入锁（``state_lock``）保证所有写操作
+串行化；FastAPI 的同步端点运行在线程池中，因此不能依赖单线程假设。
+
+重启后所有数据仍在同一个数据库文件中，在途（transit）记录不会因为超时
+或进程重启被自动退回来源格——只有显式确认/退回/异常处置才改变状态。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from contextlib import contextmanager
+from typing import Iterator
+
+DEFAULT_DB_PATH = os.environ.get(
+    "RELAB_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "relab.db")
+)
+
+# 进程内全局锁：所有对共享状态的读改写事务都必须持有。
+state_lock = threading.RLock()
+
+_conn: sqlite3.Connection | None = None
+_db_path: str = DEFAULT_DB_PATH
+
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+-- 场景元数据（当前系统只有一个活动场景；重建场景即整体重置）。
+CREATE TABLE IF NOT EXISTS meta(
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- 试剂瓶：固定体积、类别、唯一编号。
+CREATE TABLE IF NOT EXISTS bottles(
+    id       TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    volume   REAL NOT NULL CHECK(volume > 0)
+);
+
+-- 柜格：容量；closed=1 表示封闭，任何瓶不得进入（已在其中的瓶不受影响）。
+-- is_transit=1 表示指定空闲中转格，目标布局中必须保持空置。
+CREATE TABLE IF NOT EXISTS cells(
+    id         TEXT PRIMARY KEY,
+    capacity   REAL NOT NULL CHECK(capacity >= 0),
+    is_transit INTEGER NOT NULL DEFAULT 0,
+    closed     INTEGER NOT NULL DEFAULT 0
+);
+
+-- 防泄漏托盘：每个格至多属于一个托盘（tray_id 为 NULL 表示不属任何托盘）。
+CREATE TABLE IF NOT EXISTS cell_trays(
+    cell_id TEXT PRIMARY KEY REFERENCES cells(id) ON DELETE CASCADE,
+    tray_id TEXT NOT NULL
+);
+
+-- 不相容类别对（无向；录入时规范化为字典序，只存一份）。
+CREATE TABLE IF NOT EXISTS incompatible_pairs(
+    category_a TEXT NOT NULL,
+    category_b TEXT NOT NULL,
+    PRIMARY KEY(category_a, category_b)
+);
+
+-- 当前已落位布局：一瓶一行。在途瓶的“当前位置”以 transits 表为准，
+-- 确认落位时才写回/改写这里。
+CREATE TABLE IF NOT EXISTS placements(
+    bottle_id TEXT PRIMARY KEY REFERENCES bottles(id) ON DELETE CASCADE,
+    cell_id   TEXT NOT NULL REFERENCES cells(id) ON DELETE RESTRICT
+);
+
+-- 迁位计划。
+CREATE TABLE IF NOT EXISTS plans(
+    id         TEXT PRIMARY KEY,
+    status     TEXT NOT NULL CHECK(status IN ('active','completed','voided')),
+    reason     TEXT NOT NULL DEFAULT '',
+    node_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+-- 计划步骤：一次只搬一瓶。
+CREATE TABLE IF NOT EXISTS plan_steps(
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id   TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    step_no   INTEGER NOT NULL,
+    bottle_id TEXT NOT NULL REFERENCES bottles(id) ON DELETE CASCADE,
+    from_cell TEXT NOT NULL,
+    to_cell   TEXT NOT NULL,
+    status    TEXT NOT NULL CHECK(status IN ('pending','claimed','done','void')),
+    transit_id TEXT,
+    UNIQUE(plan_id, step_no)
+);
+
+-- 在途记录：领取即产生，直到确认/退回/异常处置。
+-- reserved_cell 为目的格保留容量与类别隔离；reserved_tray 为其所在托盘
+-- （可能为 NULL），托盘级冲突同样被保留。
+CREATE TABLE IF NOT EXISTS transits(
+    id            TEXT PRIMARY KEY,
+    plan_id       TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    step_id       INTEGER NOT NULL REFERENCES plan_steps(id) ON DELETE CASCADE,
+    bottle_id     TEXT NOT NULL REFERENCES bottles(id) ON DELETE CASCADE,
+    from_cell     TEXT NOT NULL,
+    reserved_cell TEXT NOT NULL,
+    reserved_tray TEXT,
+    status        TEXT NOT NULL CHECK(status IN ('in_transit','confirmed','returned','exception')),
+    claimed_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+-- 异常登记：报告实际位置但不符合隔离时，保持异常待处置。
+CREATE TABLE IF NOT EXISTS exceptions(
+    id           TEXT PRIMARY KEY,
+    transit_id   TEXT NOT NULL REFERENCES transits(id) ON DELETE CASCADE,
+    bottle_id    TEXT NOT NULL,
+    reported_cell TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    status       TEXT NOT NULL CHECK(status IN ('open','resolved')),
+    created_at   TEXT NOT NULL,
+    resolved_at  TEXT
+);
+
+-- 审计事件流（便于重启后追溯与演示）。
+CREATE TABLE IF NOT EXISTS events(
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts      TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    detail  TEXT NOT NULL
+);
+"""
+
+
+def configure(db_path: str) -> None:
+    """配置数据库文件路径（必须在首次 get_conn 之前调用，主要用于测试）。"""
+    global _db_path, _conn
+    with state_lock:
+        if _conn is not None:
+            _conn.close()
+            _conn = None
+        _db_path = db_path
+
+
+def get_conn() -> sqlite3.Connection:
+    """获取进程内共享连接（幂等）。"""
+    global _conn
+    with state_lock:
+        if _conn is None:
+            conn = sqlite3.connect(_db_path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.executescript(SCHEMA)
+            conn.commit()
+            _conn = conn
+        return _conn
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """在全局锁内开启一个立即事务（BEGIN IMMEDIATE）。"""
+    conn = get_conn()
+    with state_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def commit_safepoint() -> None:
+    """提交当前事务并立即重开一个，使已写入记录在随后抛出业务错误时不被回滚。
+
+    仅允许在 ``transaction()`` 内部调用。
+    """
+    conn = get_conn()
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+
+
+def reset_database() -> None:
+    """清空全部业务表（仅用于重建场景/测试）。
+
+    可在已持有的事务内调用：仅做 DELETE，不自行 BEGIN/COMMIT。
+    """
+    conn = get_conn()
+    for table in (
+        "events", "exceptions", "transits", "plan_steps", "plans",
+        "placements", "incompatible_pairs", "cell_trays", "cells", "bottles", "meta",
+    ):
+        conn.execute(f"DELETE FROM {table}")
