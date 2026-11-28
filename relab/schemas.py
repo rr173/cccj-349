@@ -116,6 +116,47 @@ class CountSubmit(BaseModel):
         return v
 
 
+# ---------- 成套预订 / 领用 / 归还 ----------
+
+def _validate_ids(v: list[str], what: str) -> list[str]:
+    if any(not isinstance(x, str) or not x.strip() for x in v):
+        raise ValueError(f"{what}必须为非空字符串")
+    if len(set(v)) != len(v):
+        raise ValueError(f"{what}不得重复")
+    return v
+
+
+class KitItemIn(BaseModel):
+    # 一个需求项：可接受的类别集合（取其一即满足），需要一只瓶。
+    categories: list[str] = Field(..., min_length=1)
+
+    @field_validator("categories")
+    @classmethod
+    def _valid_categories(cls, v: list[str]) -> list[str]:
+        return _validate_ids(v, "可接受类别")
+
+
+class KitOrderCreate(BaseModel):
+    # 一张预订单：一到多个需求项。
+    items: list[KitItemIn] = Field(..., min_length=1)
+
+
+class KitClaimIn(BaseModel):
+    # 幂等请求号：同一订单重复领用返回同一次发放结果。
+    request_no: str = Field(..., min_length=1)
+
+
+class KitReturnIn(BaseModel):
+    # 一次归还的非空瓶号集合；request_no 为幂等请求号。
+    request_no: str = Field(..., min_length=1)
+    bottles: list[str] = Field(..., min_length=1)
+
+    @field_validator("bottles")
+    @classmethod
+    def _valid_bottles(cls, v: list[str]) -> list[str]:
+        return _validate_ids(v, "归还瓶号")
+
+
 # ---------- 查询 ----------
 
 class BottleOut(BaseModel):
@@ -134,6 +175,9 @@ class CellOut(BaseModel):
     settled_volume: float
     reserved_bottles: list[str]
     reserved_volume: float
+    # 已领走瓶在原格的归还保留（容量与类别隔离仍被占用）。
+    return_reserved_bottles: list[str]
+    return_reserved_volume: float
 
 
 class TransitOut(BaseModel):

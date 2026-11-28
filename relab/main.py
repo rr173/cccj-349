@@ -11,11 +11,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
-from . import database, service, stocktake
+from . import database, kit, service, stocktake
 from .schemas import (
     CellPatch,
     CountSubmit,
     ExceptionOut,
+    KitClaimIn,
+    KitOrderCreate,
+    KitReturnIn,
     LayoutOut,
     PlanOut,
     PlanRequest,
@@ -201,3 +204,48 @@ def get_stocktake_report(round_id: str) -> dict:
 def approve_stocktake_report(round_id: str) -> dict:
     """管理员按报告一次批准整组账面更正；重复批准只返回原结案结果。"""
     return stocktake.approve_report(round_id)
+
+
+# ---------------- 成套预订 / 领用 / 归还 ----------------
+
+@app.post("/kit-orders", status_code=201)
+def create_kit_order(payload: KitOrderCreate) -> dict:
+    """创建成套预订单：每项列出可接受类别并需要一只瓶。
+
+    预订成功即承诺当前全部未领用单都能各自领齐（具体瓶号领用时才确定）。
+    """
+    return kit.create_order(payload)
+
+
+@app.get("/kit-orders")
+def list_kit_orders(status: str | None = Query(None, description="按状态过滤 pending/claimed/cancelled")) -> list[dict]:
+    """列出预订单（含需求项、实际发出的瓶号及其原格、归还批次）。"""
+    return kit.list_orders(status)
+
+
+@app.get("/kit-orders/{order_id}")
+def get_kit_order(order_id: str) -> dict:
+    """查询单据状态与实际发出的瓶号及其原格。"""
+    return kit.get_order(order_id)
+
+
+@app.post("/kit-orders/{order_id}/cancel")
+def cancel_kit_order(order_id: str) -> dict:
+    """取消未领用的预订单（已领用单须先归还，不能取消）。"""
+    return kit.cancel_order(order_id)
+
+
+@app.post("/kit-orders/{order_id}/claim")
+def claim_kit_order(order_id: str, payload: KitClaimIn) -> dict:
+    """领用：一次发齐全单需求；重复请求（同请求号）返回同一次发放结果。"""
+    return kit.claim_order(order_id, payload.request_no)
+
+
+@app.post("/kit-orders/{order_id}/returns")
+def return_kit_bottles(order_id: str, payload: KitReturnIn) -> dict:
+    """提交本单一次归还的非空瓶号集合（可分批）；每瓶恢复到自己的原格。
+
+    集合中有不属于本单或已归还的瓶时整批拒绝；同请求号同集合重放返回
+    原结果，同号不同集合拒绝。
+    """
+    return kit.return_bottles(order_id, payload.request_no, payload.bottles)

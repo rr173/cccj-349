@@ -184,6 +184,55 @@ CREATE TABLE IF NOT EXISTS stocktake_reports(
     approval_json TEXT
 );
 
+-- 成套预订单：一张单有一到多个需求项；预订成功即承诺“当前全部未领用单
+-- 都能各自领齐”。具体瓶号在领用时才确定并写入 kit_issues。
+CREATE TABLE IF NOT EXISTS kit_orders(
+    id               TEXT PRIMARY KEY,
+    status           TEXT NOT NULL CHECK(status IN ('pending','claimed','cancelled')),
+    claim_request_no TEXT,
+    created_at       TEXT NOT NULL,
+    claimed_at       TEXT,
+    cancelled_at     TEXT
+);
+
+-- 需求项：每项列出可接受类别（JSON 数组），需要一只瓶。
+CREATE TABLE IF NOT EXISTS kit_order_items(
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id   TEXT NOT NULL REFERENCES kit_orders(id) ON DELETE CASCADE,
+    item_no    INTEGER NOT NULL,
+    categories TEXT NOT NULL,
+    UNIQUE(order_id, item_no)
+);
+
+-- 发放记录：领用时确定瓶号与原格；status='out' 期间原格形成归还保留。
+CREATE TABLE IF NOT EXISTS kit_issues(
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    TEXT NOT NULL REFERENCES kit_orders(id) ON DELETE CASCADE,
+    item_id     INTEGER NOT NULL REFERENCES kit_order_items(id) ON DELETE CASCADE,
+    bottle_id   TEXT NOT NULL REFERENCES bottles(id) ON DELETE CASCADE,
+    origin_cell TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK(status IN ('out','returned')),
+    issued_at   TEXT NOT NULL,
+    returned_at TEXT,
+    UNIQUE(order_id, item_id)
+);
+
+-- 同一只瓶同一时刻至多一条未归还发放（并发的兜底约束；正常流程由
+-- 事务内匹配保证不会重复领出）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kit_issues_out
+    ON kit_issues(bottle_id) WHERE status='out';
+
+-- 归还批次：同一订单内 request_no 唯一，用于幂等重放；批次记录瓶号集合，
+-- 同号不同集合即拒绝。
+CREATE TABLE IF NOT EXISTS kit_return_batches(
+    id         TEXT PRIMARY KEY,
+    order_id   TEXT NOT NULL REFERENCES kit_orders(id) ON DELETE CASCADE,
+    request_no TEXT NOT NULL,
+    bottles    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(order_id, request_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_stocktake_sessions_round
     ON stocktake_sessions(round_id, cell_id, superseded);
 CREATE INDEX IF NOT EXISTS idx_stocktake_reports_round ON stocktake_reports(round_id);
@@ -252,6 +301,7 @@ def reset_database() -> None:
     conn = get_conn()
     for table in (
         "events", "exceptions", "transits", "plan_steps", "plans",
+        "kit_return_batches", "kit_issues", "kit_order_items", "kit_orders",
         "placements", "incompatible_pairs", "cell_trays", "cells", "bottles", "meta",
         "cell_state_versions",
     ):

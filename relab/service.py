@@ -4,25 +4,27 @@
 * ``placements`` 记录每瓶“最近一次确认落位”的格；
 * 存在未终结在途（in_transit / exception）的瓶不算已落位，其体积从来源格
   释放，并在目的格形成保留；
-* 其他在途瓶的目的保留在冲突检查时被视为“虚拟已落位”，于是容量、同格、
-  同托盘不相容检查一次覆盖已落位瓶与全部保留；
+* 已领走未归还的瓶（kit_issues）也不算已落位，其原格形成归还保留
+  （容量 + 类别隔离），直到原瓶实际归还；
+* 在途目的保留与领用归还保留在冲突检查时被视为“虚拟已落位”，于是容量、
+  同格、同托盘不相容检查一次覆盖已落位瓶与全部保留；
 * 超时/重启不会自动回退在途瓶，只有显式确认、退回或异常处置才终结在途。
 """
 from __future__ import annotations
 
 import sqlite3
 
-from . import database
+from . import database, kit, state
 from .common import (  # noqa: F401  (ServiceError/OPEN_TRANSIT_STATUSES 供路由、测试复用)
     OPEN_TRANSIT_STATUSES,
     ServiceError,
+    bump_cells,
     log_event,
     new_id,
     now_ts,
 )
-from .rules import Violation, can_place_in_cell, check_layout, normalize_pair
+from .rules import check_layout, normalize_pair
 from .solver import (
-    Move,
     NoSolutionError,
     SearchLimitExceeded,
     SolverError,
@@ -30,7 +32,6 @@ from .solver import (
     solve,
     validate_endpoints,
 )
-from .stocktake import bump_cells
 
 
 def _now() -> str:
@@ -48,20 +49,12 @@ def _log(conn: sqlite3.Connection, kind: str, detail: str) -> None:
 # ---------------------------------------------------------------- 数据读取
 
 def _load_static(conn: sqlite3.Connection) -> dict:
-    bottles = {r["id"]: (r["category"], r["volume"]) for r in conn.execute("SELECT * FROM bottles")}
-    cells = {r["id"]: r for r in conn.execute("SELECT * FROM cells")}
-    cell_tray = {r["cell_id"]: r["tray_id"] for r in conn.execute("SELECT * FROM cell_trays")}
-    incompat = frozenset((r["category_a"], r["category_b"]) for r in conn.execute("SELECT * FROM incompatible_pairs"))
-    return {"bottles": bottles, "cells": cells, "cell_tray": cell_tray, "incompat": incompat}
+    """委托给 state 模块的统一静态数据视图。"""
+    return state.load_static(conn)
 
 
 def _open_transits(conn: sqlite3.Connection, exclude: str | None = None) -> list[sqlite3.Row]:
-    sql = f"SELECT * FROM transits WHERE status IN {OPEN_TRANSIT_STATUSES}"
-    params: tuple = ()
-    if exclude:
-        sql += " AND id != ?"
-        params = (exclude,)
-    return list(conn.execute(sql, params).fetchall())
+    return state.open_transits(conn, exclude=exclude)
 
 
 def _effective_settled(
@@ -69,29 +62,14 @@ def _effective_settled(
     exclude_bottle: str | None = None,
     exclude_transit: str | None = None,
 ) -> dict[str, str]:
-    """当前世界视图：已落位瓶 + 其他在途瓶的目的保留（虚拟落位）。"""
-    static = _load_static(conn)
-    moving = {t["bottle_id"] for t in _open_transits(conn)}
-    settled: dict[str, str] = {}
-    for r in conn.execute("SELECT bottle_id, cell_id FROM placements"):
-        if r["bottle_id"] in moving:
-            continue
-        settled[r["bottle_id"]] = r["cell_id"]
-    # 其他在途瓶按其保留目的格占位。
-    for t in _open_transits(conn, exclude=exclude_transit):
-        settled[t["bottle_id"]] = t["reserved_cell"]
-    if exclude_bottle:
-        settled.pop(exclude_bottle, None)
-    return settled
+    """当前世界视图：已落位瓶 + 在途目的保留 + 领用归还保留（虚拟落位）。"""
+    return state.effective_settled(
+        conn, exclude_bottle=exclude_bottle, exclude_transit=exclude_transit
+    )
 
 
 def _view_dicts(static: dict) -> tuple[dict, dict, dict, frozenset, frozenset]:
-    bottle_categories = {b: c for b, (c, _v) in static["bottles"].items()}
-    bottle_volumes = {b: v for b, (_c, v) in static["bottles"].items()}
-    cell_capacity = {cid: row["capacity"] for cid, row in static["cells"].items()}
-    closed = frozenset(cid for cid, row in static["cells"].items() if row["closed"])
-    transit_cells = frozenset(cid for cid, row in static["cells"].items() if row["is_transit"])
-    return bottle_categories, bottle_volumes, cell_capacity, closed, transit_cells
+    return state.view_dicts(static)
 
 
 def _check_placement(
@@ -100,14 +78,7 @@ def _check_placement(
     cell_id: str,
     exclude_transit: str | None = None,
 ) -> tuple[bool, str]:
-    static = _load_static(conn)
-    cats, vols, caps, closed, _ = _view_dicts(static)
-    if cell_id not in caps:
-        return False, f"格 {cell_id} 不存在"
-    view = _effective_settled(conn, exclude_bottle=bottle_id, exclude_transit=exclude_transit)
-    return can_place_in_cell(
-        bottle_id, cell_id, view, cats, vols, caps, static["cell_tray"], static["incompat"], closed
-    )
+    return state.check_placement(conn, bottle_id, cell_id, exclude_transit=exclude_transit)
 
 
 def _guard_no_open_exceptions(conn: sqlite3.Connection) -> None:
@@ -152,6 +123,9 @@ def setup_scenario(payload) -> dict:
         unknown = set(payload.initial_placement.values()) - cell_set
         if unknown:
             raise ServiceError("invalid", f"初始布局引用不存在的格：{sorted(unknown)}", 400)
+
+        # 未取消的待领单或尚未归还的领用瓶会阻止重建场景。
+        kit.ensure_scenario_rebuildable(conn)
 
         database.reset_database()
 
@@ -202,9 +176,11 @@ def _build_solver_input(conn: sqlite3.Connection, goal: dict[str, str]) -> Solve
     static = _load_static(conn)
     cats, vols, caps, closed, transit_cells = _view_dicts(static)
     current = {r["bottle_id"]: r["cell_id"] for r in conn.execute("SELECT bottle_id, cell_id FROM placements")}
+    # 已领走瓶不可搬：其归还保留在求解中作为固定占位。
+    fixed = state.out_bottle_cells(conn)
     return SolverInput.build(
         cats, vols, caps, static["cell_tray"], list(static["incompat"]),
-        closed, transit_cells, current, goal,
+        closed, transit_cells, current, goal, fixed_bottles=fixed,
     )
 
 
@@ -222,6 +198,13 @@ def create_plan(goal: dict[str, str], max_nodes: int = 300_000) -> dict:
         unknown = set(goal.values()) - set(static["cells"].keys())
         if unknown:
             raise ServiceError("invalid", f"目标布局引用不存在的格：{sorted(unknown)}", 400)
+
+        # 全量目标仍收全量瓶号；借出瓶的目标须是其归还保留格。
+        out_map = state.out_bottle_cells(conn)
+        bad_out = {b: goal.get(b) for b, origin in out_map.items() if goal.get(b) != origin}
+        if bad_out:
+            detail = ", ".join(f"{b} 应为 {out_map[b]}（收到 {g}）" for b, g in sorted(bad_out.items()))
+            raise ServiceError("invalid", f"借出瓶的目标格必须是其归还保留格：{detail}", 400)
 
         data = _build_solver_input(conn, goal)
         try:
@@ -359,11 +342,27 @@ def claim_next(plan_id: str | None = None) -> dict:
                 "原计划已作废，请重新求解",
             )
 
+        # 已领走未归还的瓶不能作为可搬瓶；瓶归还后该步骤可继续领取（计划不作废）。
+        out_map = state.out_bottle_cells(conn)
+        if step["bottle_id"] in out_map:
+            raise ServiceError(
+                "conflict",
+                f"瓶 {step['bottle_id']} 已被领用（归还保留格 {out_map[step['bottle_id']]}），"
+                "归还前不能搬运；计划保持有效",
+            )
+
         ok, reason = _check_placement(conn, step["bottle_id"], step["to_cell"])
         if not ok:
             _void_plan(conn, plan["id"], f"目的格 {step['to_cell']} 不再满足接收条件：{reason}")
             database.commit_safepoint()
             raise ServiceError("conflict", f"目的格保留失败：{reason}，原计划已作废，请重新求解")
+
+        # 该瓶进入在途后不再可供领用：不得使未领用预订单无法兑现（计划不作废）。
+        kit.ensure_all_pending_feasible(
+            conn,
+            unavailable_extra={step["bottle_id"]},
+            context=f"瓶 {step['bottle_id']} 进入在途后可供领用的瓶不足",
+        )
 
         static = _load_static(conn)
         tray = static["cell_tray"].get(step["to_cell"])
@@ -656,16 +655,21 @@ def patch_cell(cell_id: str, capacity: float | None, closed: bool | None) -> dic
         static = _load_static(conn)
         moving = {t["bottle_id"] for t in _open_transits(conn)}
         settled_rows = conn.execute("SELECT bottle_id, cell_id FROM placements").fetchall()
+        out_map = state.out_bottle_cells(conn)
 
         settled_here = [r["bottle_id"] for r in settled_rows
-                        if r["cell_id"] == cell_id and r["bottle_id"] not in moving]
+                        if r["cell_id"] == cell_id and r["bottle_id"] not in moving
+                        and r["bottle_id"] not in out_map]
         reserved_here = [t["bottle_id"] for t in _open_transits(conn) if t["reserved_cell"] == cell_id]
+        # 已领走瓶的归还保留同样占用该格容量与隔离条件，直到原瓶实际归还。
+        return_reserved_here = sorted(b for b, c in out_map.items() if c == cell_id)
 
         if closed is True and not cell["closed"]:
-            if settled_here or reserved_here:
+            if settled_here or reserved_here or return_reserved_here:
                 raise ServiceError(
                     "conflict",
-                    f"格 {cell_id} 仍有已落位瓶 {settled_here} 或在途保留 {reserved_here}，封闭会使其变非法，已拒绝",
+                    f"格 {cell_id} 仍有已落位瓶 {settled_here}、在途保留 {reserved_here} 或"
+                    f"归还保留 {return_reserved_here}，封闭会使其变非法，已拒绝",
                 )
             pending = conn.execute(
                 "SELECT COUNT(*) AS n FROM plan_steps ps WHERE ps.to_cell=? AND ps.status IN ('pending','claimed')",
@@ -677,11 +681,12 @@ def patch_cell(cell_id: str, capacity: float | None, closed: bool | None) -> dic
         new_capacity = cell["capacity"] if capacity is None else capacity
         if capacity is not None and capacity < cell["capacity"]:
             vols = {b: v for b, (_c, v) in static["bottles"].items()}
-            need = sum(vols[b] for b in settled_here) + sum(vols[b] for b in reserved_here)
+            need = (sum(vols[b] for b in settled_here) + sum(vols[b] for b in reserved_here)
+                    + sum(vols[b] for b in return_reserved_here))
             if need > new_capacity + 1e-9:
                 raise ServiceError(
                     "conflict",
-                    f"调小后容量 {new_capacity:g} 小于已落位+在途保留体积 {need:g}，会使现状非法，已拒绝",
+                    f"调小后容量 {new_capacity:g} 小于已落位+在途保留+归还保留体积 {need:g}，会使现状非法，已拒绝",
                 )
 
         if closed is not None:
@@ -703,14 +708,17 @@ def get_layout() -> dict:
         if not static["bottles"]:
             raise ServiceError("not_found", "尚未录入场景", 404)
         moving = {t["bottle_id"] for t in _open_transits(conn)}
+        out_map = state.out_bottle_cells(conn)
         placements = conn.execute("SELECT * FROM placements").fetchall()
         open_transits = _open_transits(conn)
 
         cells_out = []
         for cid, row in static["cells"].items():
             settled_b = [r["bottle_id"] for r in placements
-                         if r["cell_id"] == cid and r["bottle_id"] not in moving]
+                         if r["cell_id"] == cid and r["bottle_id"] not in moving
+                         and r["bottle_id"] not in out_map]
             reserved_b = [t["bottle_id"] for t in open_transits if t["reserved_cell"] == cid]
+            return_reserved_b = [b for b, c in out_map.items() if c == cid]
             vols = {b: v for b, (_c, v) in static["bottles"].items()}
             cells_out.append({
                 "id": cid,
@@ -722,6 +730,8 @@ def get_layout() -> dict:
                 "settled_volume": sum(vols[b] for b in settled_b),
                 "reserved_bottles": sorted(reserved_b),
                 "reserved_volume": sum(vols[b] for b in reserved_b),
+                "return_reserved_bottles": sorted(return_reserved_b),
+                "return_reserved_volume": sum(vols[b] for b in return_reserved_b),
             })
 
         active = conn.execute("SELECT id FROM plans WHERE status='active' ORDER BY created_at DESC LIMIT 1").fetchone()

@@ -13,17 +13,19 @@
   异常报位或格参数每次变化都 +1；session 记录开启时的基线版本，封存时
   基线落后即判“需重数”。瓶离开又回来产生两次 +1，不会被当成未变动。
 * 封存时固化同一时点的账面与全部清单，差异分类一次性写入报告快照，
-  后续操作和重启都不改写当时结论。
+  后续操作和重启都不改写当时结论。已领走瓶（kit）不算柜内实物、不列
+  缺失；若实际扫到则单列 checked_out_scanned 并阻止批准更正。
 * 批准只允许“已落位瓶唯一可确认的错格”这一类差异，且封存时无开放搬运
   异常；批准前复核封存到批准之间相关格（含同托盘格）未再变动，并用当前
-  容量、封闭、隔离、在途保留规则整体核验更正后的账面。
+  容量、封闭、隔离、在途保留与领用归还保留规则整体核验更正后的账面，
+  同时确认更正后全部未领用预订单仍能领齐。
 """
 from __future__ import annotations
 
 import json
 import sqlite3
 
-from . import database
+from . import database, kit, state
 from .common import OPEN_TRANSIT_STATUSES, ServiceError, log_event, new_id, now_ts
 from .rules import check_layout
 
@@ -46,45 +48,6 @@ def _active_round(conn: sqlite3.Connection) -> sqlite3.Row | None:
         "ORDER BY rowid DESC LIMIT 1",
         (sid,),
     ).fetchone()
-
-
-def bump_cells(conn: sqlite3.Connection, cell_ids) -> None:
-    """推进这些格的变动版本。
-
-    * 全局版本 ``cell_state_versions`` 无条件 +1：不随盘点轮封存冻结，
-      供批准时对比“封存到批准之间”守护格是否变动；
-    * 对 open 盘点轮再维护轮内序号：封存时用它判断哪些清单须重数。
-      sealed/approved 轮不再累积轮内序号。
-
-    仅在已持有写事务时调用。
-    """
-    cells = {c for c in cell_ids if c}
-    if not cells:
-        return
-    for cid in cells:
-        conn.execute(
-            "INSERT INTO cell_state_versions(cell_id, version) VALUES (?,1) "
-            "ON CONFLICT(cell_id) DO UPDATE SET version=version+1",
-            (cid,),
-        )
-    # 轮内序号只推进“当前场景”的 open 轮；重建前的旧轮不再累积。
-    sid_row = conn.execute("SELECT value FROM meta WHERE key='scenario_id'").fetchone()
-    if sid_row is None:
-        return
-    open_rounds = [
-        r["id"]
-        for r in conn.execute(
-            "SELECT id FROM stocktake_rounds WHERE status='open' AND scenario_id=?",
-            (sid_row["value"],),
-        ).fetchall()
-    ]
-    for rid in open_rounds:
-        for cid in cells:
-            conn.execute(
-                "INSERT INTO stocktake_cell_changes(round_id, cell_id, version) VALUES (?,?,1) "
-                "ON CONFLICT(round_id, cell_id) DO UPDATE SET version=version+1",
-                (rid, cid),
-            )
 
 
 def _global_versions(conn: sqlite3.Connection) -> dict[str, int]:
@@ -340,18 +303,25 @@ def seal_round(round_id: str) -> dict:
         return _load_report_response(conn, round_id)
 
 
-def _book_view(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str], set[str]]:
-    """封存时点账面：已落位瓶 -> 格；在途保留（虚拟落位）瓶 -> 保留格；在途瓶集合。"""
+def _book_view(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, str], set[str], dict[str, str]]:
+    """封存时点账面四元组：
+
+    * 已落位瓶 -> 格；
+    * 在途目的保留（虚拟落位）瓶 -> 保留格；
+    * 在途瓶集合；
+    * 已领走瓶 -> 归还保留格（不算柜内实物，但保留容量与隔离条件）。
+    """
     moving_rows = conn.execute(
         f"SELECT bottle_id, reserved_cell FROM transits WHERE status IN {OPEN_TRANSIT_STATUSES}"
     ).fetchall()
     moving = {r["bottle_id"] for r in moving_rows}
+    out_map = state.out_bottle_cells(conn)
     settled_book: dict[str, str] = {}
     for r in conn.execute("SELECT bottle_id, cell_id FROM placements"):
-        if r["bottle_id"] not in moving:
+        if r["bottle_id"] not in moving and r["bottle_id"] not in out_map:
             settled_book[r["bottle_id"]] = r["cell_id"]
     reserved_book = {r["bottle_id"]: r["reserved_cell"] for r in moving_rows}
-    return settled_book, reserved_book, moving
+    return settled_book, reserved_book, moving, out_map
 
 
 def _build_report(
@@ -366,7 +336,7 @@ def _build_report(
         "cells": {r["id"]: dict(r) for r in conn.execute("SELECT * FROM cells")},
         "cell_tray": {r["cell_id"]: r["tray_id"] for r in conn.execute("SELECT * FROM cell_trays")},
     }
-    settled_book, reserved_book, moving = _book_view(conn)
+    settled_book, reserved_book, moving, out_map = _book_view(conn)
 
     # 清单视图：瓶 -> 扫到的格们；格 -> 瓶号清单。
     scanned_at: dict[str, list[str]] = {}
@@ -378,7 +348,7 @@ def _build_report(
             scanned_at.setdefault(b, []).append(cid)
 
     discrepancies = {
-        # 登记在格却未扫到（在途瓶未扫到不算缺失，故只看已落位账面）。
+        # 登记在格却未扫到（在途瓶与已领走瓶未扫到都不算缺失，故只看已落位账面）。
         "registered_not_scanned": [],
         # 已落位瓶扫到另一个格（唯一可批准更正的错格）。
         "settled_wrong_cell": [],
@@ -388,6 +358,8 @@ def _build_report(
         "unregistered_bottle": [],
         # 在途瓶被扫到（目的保留不当实物，单独成类）。
         "in_transit_scanned": [],
+        # 已领走瓶被扫到（归还保留不当实物，单独成类并阻止批准更正）。
+        "checked_out_scanned": [],
     }
 
     all_registered = set(static["bottles"].keys())
@@ -401,6 +373,15 @@ def _build_report(
                     "scanned_cells": cells_scanned,
                 })
             # 在途瓶未扫到：不算缺失，也不在任何分类中出现。
+            continue
+        if b in out_map:
+            if cells_scanned:
+                discrepancies["checked_out_scanned"].append({
+                    "bottle_id": b,
+                    "origin_cell": out_map[b],
+                    "scanned_cells": cells_scanned,
+                })
+            # 已领走瓶未扫到：不算缺失（领走瓶本就不在柜内）。
             continue
         book_cell = settled_book.get(b)
         if not cells_scanned:
@@ -479,6 +460,9 @@ def _build_report(
             ],
             "transit_reservations": [
                 {"bottle_id": b, "cell_id": c} for b, c in sorted(reserved_book.items())
+            ],
+            "return_reservations": [
+                {"bottle_id": b, "cell_id": c} for b, c in sorted(out_map.items())
             ],
         },
         "submitted_lists": [
@@ -601,22 +585,24 @@ def approve_report(round_id: str) -> dict:
             (r["category_a"], r["category_b"]) for r in conn.execute("SELECT * FROM incompatible_pairs")
         )
 
-        settled_book, reserved_book, moving = _book_view(conn)
-        # 错格瓶必须当前仍是已落位瓶：若它在封存后进入在途，其账面格/实扫格
-        # 必然已发生变动，正常应由第 2 步版本守护拦截；这里再做显式防御。
+        settled_book, reserved_book, moving, out_map = _book_view(conn)
+        # 错格瓶必须当前仍是已落位瓶：若它在封存后进入在途或被领走，其账面格/
+        # 实扫格必然已发生变动，正常应由第 2 步版本守护拦截；这里再做显式防御。
         correction_bottles = {b for b, _book, _scanned in corrections}
-        drifted = sorted(correction_bottles & moving)
+        drifted = sorted(correction_bottles & (moving | set(out_map)))
         if drifted:
             raise ServiceError(
                 "conflict",
-                f"整组账面更正未获批准：错格瓶 {drifted} 已处于在途，账面前提变化，须重新盘点",
+                f"整组账面更正未获批准：错格瓶 {drifted} 已处于在途或已被领用，账面前提变化，须重新盘点",
             )
         corrected = dict(settled_book)
         for bottle_id, _book_cell, scanned_cell in corrections:
             corrected[bottle_id] = scanned_cell
-        # 在途目的保留作为虚拟落位一并纳入整体核验。
+        # 在途目的保留与领用归还保留作为虚拟落位一并纳入整体核验。
         effective_view = dict(corrected)
         for b, c in reserved_book.items():
+            effective_view.setdefault(b, c)
+        for b, c in out_map.items():
             effective_view.setdefault(b, c)
 
         violations = check_layout(
@@ -628,6 +614,11 @@ def approve_report(round_id: str) -> dict:
             raise ServiceError(
                 "conflict", f"更正后的整体账面不满足当前规则，账面与计划保持原样：{detail}"
             )
+
+        # 更正成功后仍须能兑现全部未领用预订单（归还保留已由上一步核验）。
+        kit.ensure_all_pending_feasible(
+            conn, positions=corrected, context="盘点更正后可领用瓶不足"
+        )
 
         # 4. 条件全部满足：实落位补记、余下计划作废、结案结果同时生效。
         active_plan_ids = [

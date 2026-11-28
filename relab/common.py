@@ -1,4 +1,4 @@
-"""跨模块共享的基础件：业务错误类型、时间/id 生成、审计日志。"""
+"""跨模块共享的基础件：业务错误类型、时间/id 生成、审计日志、格变动版本。"""
 from __future__ import annotations
 
 import sqlite3
@@ -31,3 +31,42 @@ def log_event(conn: sqlite3.Connection, kind: str, detail: str) -> None:
 
 # 未终结的在途状态：在途瓶不占已落位账面，目的格形成保留。
 OPEN_TRANSIT_STATUSES = ("in_transit", "exception")
+
+
+def bump_cells(conn: sqlite3.Connection, cell_ids) -> None:
+    """推进这些格的变动版本。
+
+    * 全局版本 ``cell_state_versions`` 无条件 +1：不随盘点轮封存冻结，
+      供批准时对比“封存到批准之间”守护格是否变动；
+    * 对 open 盘点轮再维护轮内序号：封存时用它判断哪些清单须重数。
+      sealed/approved 轮不再累积轮内序号。
+
+    仅在已持有写事务时调用。
+    """
+    cells = {c for c in cell_ids if c}
+    if not cells:
+        return
+    for cid in cells:
+        conn.execute(
+            "INSERT INTO cell_state_versions(cell_id, version) VALUES (?,1) "
+            "ON CONFLICT(cell_id) DO UPDATE SET version=version+1",
+            (cid,),
+        )
+    # 轮内序号只推进“当前场景”的 open 轮；重建前的旧轮不再累积。
+    sid_row = conn.execute("SELECT value FROM meta WHERE key='scenario_id'").fetchone()
+    if sid_row is None:
+        return
+    open_rounds = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM stocktake_rounds WHERE status='open' AND scenario_id=?",
+            (sid_row["value"],),
+        ).fetchall()
+    ]
+    for rid in open_rounds:
+        for cid in cells:
+            conn.execute(
+                "INSERT INTO stocktake_cell_changes(round_id, cell_id, version) VALUES (?,?,1) "
+                "ON CONFLICT(round_id, cell_id) DO UPDATE SET version=version+1",
+                (rid, cid),
+            )

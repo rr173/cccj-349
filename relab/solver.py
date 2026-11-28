@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from .rules import Violation, can_place_in_cell, check_layout, normalize_pair
+from .rules import Violation, check_layout, normalize_pair
 
 
 class SolverError(ValueError):
@@ -52,6 +52,9 @@ class SolverInput:
     transit_cells: frozenset[str]
     initial: dict[str, str]
     goal: dict[str, str]
+    # 固定瓶（如已领走瓶的归还保留）：在初始与目标中必须同格，
+    # 求解时不产生任何移动，但其容量与类别隔离在每个状态中照常占用。
+    fixed_bottles: frozenset[str] = frozenset()
 
     @classmethod
     def build(
@@ -65,6 +68,7 @@ class SolverInput:
         transit_cells: set[str] | frozenset[str],
         initial: dict[str, str],
         goal: dict[str, str],
+        fixed_bottles: set[str] | frozenset[str] | None = None,
     ) -> "SolverInput":
         pairs = frozenset(normalize_pair(a, b) for a, b in incompatible_raw)
         return cls(
@@ -77,6 +81,7 @@ class SolverInput:
             transit_cells=frozenset(transit_cells),
             initial=dict(initial),
             goal=dict(goal),
+            fixed_bottles=frozenset(fixed_bottles or ()),
         )
 
 
@@ -110,6 +115,10 @@ def validate_endpoints(data: SolverInput) -> list[Violation]:
     occupied_transit = sorted({c for c in data.goal.values() if c in data.transit_cells})
     if occupied_transit:
         raise SolverError(f"中转格在目标布局中必须空置，被占用：{occupied_transit}")
+    moved_fixed = sorted(b for b in data.fixed_bottles
+                         if data.initial.get(b) != data.goal.get(b))
+    if moved_fixed:
+        raise SolverError(f"固定瓶（归还保留）的初始与目标格位必须相同：{moved_fixed}")
     return violations
 
 
@@ -157,6 +166,11 @@ class _Index:
                 if not self.closed[k] and self.vol[i] <= self.cap[k] + 1e-9:
                     ok_cells.append(k)
             self.allowed_cells.append(ok_cells)
+        # 固定瓶（归还保留）不可搬：不为其枚举任何目的格，于是不产生移动，
+        # 但其体积与类别仍通过状态编码在每个中间状态中占用原格。
+        for i, b in enumerate(self.bottles):
+            if b in data.fixed_bottles:
+                self.allowed_cells[i] = []
 
         # 整数状态编码：每瓶占 4 bit（格数 <= 10 < 16），瓶 i 位于第 4*i 位。
         self.shifts = [4 * i for i in range(self.n_b)]
