@@ -50,14 +50,46 @@
 - 超时/重启**不会**自动把瓶退回来源；数据持久化在 SQLite，重启后可继续
   确认原搬运。
 
+## 逐格盲盘与盘点结案
+
+培训管理员可在迁位继续办理的同时做一轮**逐格盲盘**（只扫训练道具瓶号，
+不使用真试剂或外部扫码设备）：
+
+- 一轮盘点覆盖当前场景的**全部柜格**。操作员先开启某格清点，再提交本次
+  实际扫到的瓶号集合；空格也必须交空清单。清点接口**不返回应有瓶号**。
+- 同格可重数：每次开启生成新会话并作废旧会话，**晚到的旧清单不能覆盖
+  新清单**。
+- 从开启清点到整轮封存之间，只要该格的已落位瓶、目的保留、异常报位或
+  格参数发生变化，该格即标记 `stale` 须重数；报位改写/异常结清时先前
+  涉及的格也算变动，瓶离开又回来同样算变动。未受影响格的清单继续有效，
+  盘点期间不用停办迁位。
+- 封存一次性给出所有缺单或需重数的格；全部有效时，用**同一时点**的账面
+  与清单比对，按瓶号区分五类差异并给出相关格位：
+  `registered_not_scanned`（登记在格却未扫到）、`settled_wrong_cell`
+  （已落位瓶扫到另一个格）、`scanned_in_multiple_cells`（多格扫到）、
+  `unregistered_bottle`（未登记瓶号）、`in_transit_scanned`（在途瓶被
+  扫到）。目的保留不当实物，未扫到的在途瓶不算缺失；开放搬运异常单列。
+- 封存报告是**固化快照**，事后可查，后续操作和重启都不改写当时结论。
+- 只有差异**全部是已落位瓶唯一可确认的错格**、且封存时无开放搬运异常，
+  管理员才能按报告一次批准**整组账面更正**。批准前还要复核：封存到批准
+  之间所有错格瓶的账面格、实扫格及其所属托盘内的格均未变动，并用当前
+  容量、封闭、隔离与在途保留规则核验更正后的整体账面。别处的迁位不
+  阻碍更正。
+- 更正只是补记已摆放结果（两瓶互错可整组更正），**不生成搬运步骤**；
+  实落位、余下计划作废、结案结果同时生效，已领取的在途搬运仍可继续
+  确认。条件不满足时账面与计划保持原样；重复批准只返回原结案结果。
+- 重建场景后旧报告仍可查阅；旧清单与未批准报告不能用于新场景，不同轮
+  的清单不可混用。
+
 ## 运行
 
 ```bash
 pip install -r requirements.txt
 RELAB_DB_PATH=./relab.db python3 -m uvicorn relab.main:app --port 8000
 # 交互文档：http://127.0.0.1:8000/docs
-python3 examples/api_demo.py     # 真实起服后的端到端调用示例
-python3 -m pytest tests/ -q      # 测试套件
+python3 examples/api_demo.py          # 迁位流程端到端调用示例
+python3 examples/stocktake_demo.py    # 盘点保留 + 整组更正结案示例
+python3 -m pytest tests/ -q           # 测试套件
 ```
 
 ## 接口一览
@@ -77,6 +109,14 @@ python3 -m pytest tests/ -q      # 测试套件
 | GET | `/transits` | 在途查询（`open_only` 控制是否含历史） |
 | GET | `/exceptions` | 异常查询 |
 | GET | `/events` | 审计事件流 |
+| POST | `/stocktake/rounds` | 开启一轮盘点（覆盖全部柜格） |
+| GET | `/stocktake/rounds` | 各轮概要（重建前的旧轮只给概要，不含清单） |
+| GET | `/stocktake/rounds/{id}` | 逐格清点进度/已提交清单（盲盘，无应有瓶号） |
+| POST | `/stocktake/rounds/{id}/cells/{cell}/open` | 开启/重数某格清点（作废旧会话） |
+| POST | `/stocktake/rounds/{id}/sessions/{sid}/submit` | 提交实扫瓶号集合（空格交空清单；旧会话被拒） |
+| POST | `/stocktake/rounds/{id}/seal` | 整轮封存：缺单/须重数一次给出，否则固化报告 |
+| GET | `/stocktake/rounds/{id}/report` | 查阅封存报告快照（重建场景后旧报告仍可查） |
+| POST | `/stocktake/rounds/{id}/approve` | 管理员一次批准整组账面更正结案（重复批准幂等） |
 
 错误统一为 `{"error": {"code": ..., "message": ...}}`，
 常见 code：`invalid`(400)、`not_found`(404)、`conflict`(409)、`exception`(409)。
@@ -89,8 +129,10 @@ relab/
   rules.py      纯函数规则引擎（容量/同格/同托盘不相容）
   solver.py     双向 BFS 最少步数求解
   schemas.py    Pydantic 模型
-  service.py    事务化业务状态机
+  common.py     共享基础件（业务错误、时间/id、审计、在途状态常量）
+  service.py    事务化业务状态机（场景/计划/在途/异常/格参数）
+  stocktake.py  逐格盲盘、封存报告、整组更正结案
   main.py       FastAPI 路由
-tests/          单元、随机对照、端到端、重启持久化测试
-examples/       接口调用示例
+tests/          单元、随机对照、端到端、重启持久化、盘点测试
+examples/       接口调用示例（api_demo / stocktake_demo）
 ```

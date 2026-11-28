@@ -128,6 +128,65 @@ CREATE TABLE IF NOT EXISTS events(
     kind    TEXT NOT NULL,
     detail  TEXT NOT NULL
 );
+
+-- 盘点轮：一轮覆盖该场景的全部柜格。scenario_id 标识所属场景，
+-- 重建场景会产生新的 scenario_id，旧轮/旧清单因此不能用于新场景，
+-- 但旧报告仍可按 id 查阅（这些表不参与 reset_database 清空）。
+CREATE TABLE IF NOT EXISTS stocktake_rounds(
+    id          TEXT PRIMARY KEY,
+    scenario_id TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK(status IN ('open','sealed','approved')),
+    created_at  TEXT NOT NULL,
+    sealed_at   TEXT,
+    approved_at TEXT
+);
+
+-- 逐格清点会话：同格可重数，rowid 最大的一条为当前会话；旧会话被
+-- superseded=1 标记后，其晚到的清单不能覆盖新会话的清单。
+CREATE TABLE IF NOT EXISTS stocktake_sessions(
+    id                 TEXT PRIMARY KEY,
+    round_id           TEXT NOT NULL,
+    cell_id            TEXT NOT NULL,
+    baseline_version   INTEGER NOT NULL,
+    submitted          INTEGER NOT NULL DEFAULT 0,
+    scanned_bottles    TEXT NOT NULL DEFAULT '[]',
+    superseded         INTEGER NOT NULL DEFAULT 0,
+    opened_at          TEXT NOT NULL,
+    submitted_at       TEXT,
+    UNIQUE(round_id, cell_id, id)
+);
+
+-- 格变动序号：盘点开启后，该格的已落位瓶/目的保留/异常报位/格参数
+-- 每次发生变化即 +1。瓶离开又回来会产生两次变动，版本同样前进，
+-- 因此“回来”不会被误判为未变动。
+CREATE TABLE IF NOT EXISTS stocktake_cell_changes(
+    round_id    TEXT NOT NULL,
+    cell_id     TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    PRIMARY KEY(round_id, cell_id)
+);
+
+-- 全局格状态版本：不随盘点轮封存而冻结，任何格状态变化都 +1。
+-- 封存时快照、批准时对比，用于发现“封存到批准之间”守护格的变动。
+CREATE TABLE IF NOT EXISTS cell_state_versions(
+    cell_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL DEFAULT 0
+);
+
+-- 封存/结案报告快照：封存时一次性固化账面、清单与差异结论，
+-- 之后任何操作（含重启）都不改写；approval 字段记录批准结案结果。
+CREATE TABLE IF NOT EXISTS stocktake_reports(
+    id           TEXT PRIMARY KEY,
+    round_id     TEXT NOT NULL,
+    scenario_id  TEXT NOT NULL,
+    sealed_at    TEXT NOT NULL,
+    report_json  TEXT NOT NULL,
+    approval_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_stocktake_sessions_round
+    ON stocktake_sessions(round_id, cell_id, superseded);
+CREATE INDEX IF NOT EXISTS idx_stocktake_reports_round ON stocktake_reports(round_id);
 """
 
 
@@ -182,13 +241,18 @@ def commit_safepoint() -> None:
 
 
 def reset_database() -> None:
-    """清空全部业务表（仅用于重建场景/测试）。
+    """清空当前场景的全部业务表（仅用于重建场景/测试）。
 
     可在已持有的事务内调用：仅做 DELETE，不自行 BEGIN/COMMIT。
+
+    盘点相关表（stocktake_*）刻意不清空：重建后旧封存报告仍可事后查阅，
+    旧轮通过 scenario_id 与新场景隔离，业务层拒绝把旧清单/未批准报告
+    用到新场景。
     """
     conn = get_conn()
     for table in (
         "events", "exceptions", "transits", "plan_steps", "plans",
         "placements", "incompatible_pairs", "cell_trays", "cells", "bottles", "meta",
+        "cell_state_versions",
     ):
         conn.execute(f"DELETE FROM {table}")

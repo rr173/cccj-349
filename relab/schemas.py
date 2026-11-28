@@ -102,6 +102,20 @@ class CellPatch(BaseModel):
     closed: bool | None = None
 
 
+# ---------- 盘点 ----------
+
+class CountSubmit(BaseModel):
+    # 本次实际扫到的训练道具瓶号集合；空格交空清单。
+    scanned_bottles: list[str] = Field(default_factory=list)
+
+    @field_validator("scanned_bottles")
+    @classmethod
+    def _nonempty_ids(cls, v: list[str]) -> list[str]:
+        if any(not isinstance(b, str) or not b.strip() for b in v):
+            raise ValueError("瓶号必须为非空字符串")
+        return v
+
+
 # ---------- 查询 ----------
 
 class BottleOut(BaseModel):

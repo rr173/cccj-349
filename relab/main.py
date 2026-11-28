@@ -11,9 +11,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
-from . import database, service
+from . import database, service, stocktake
 from .schemas import (
     CellPatch,
+    CountSubmit,
     ExceptionOut,
     LayoutOut,
     PlanOut,
@@ -150,3 +151,53 @@ def resolve_exception(transit_id: str, payload: ResolveExceptionRequest) -> dict
 @app.get("/events")
 def list_events(limit: int = Query(100, ge=1, le=1000)) -> list[dict]:
     return service.list_events(limit)
+
+
+# ---------------- 逐格盲盘与结案 ----------------
+
+@app.post("/stocktake/rounds", status_code=201)
+def open_stocktake_round() -> dict:
+    """开启一轮盘点，覆盖当前场景全部柜格（盘点期间不用停办迁位）。"""
+    return stocktake.open_round()
+
+
+@app.get("/stocktake/rounds")
+def list_stocktake_rounds() -> list[dict]:
+    """列出各轮盘点；属于已重建旧场景的轮只给概要，旧清单不返回。"""
+    return stocktake.list_rounds()
+
+
+@app.get("/stocktake/rounds/{round_id}")
+def get_stocktake_round(round_id: str) -> dict:
+    """逐格清点进度与已提交清单（盲盘：不返回任何应有瓶号）。"""
+    return stocktake.get_round(round_id)
+
+
+@app.post("/stocktake/rounds/{round_id}/cells/{cell_id}/open", status_code=201)
+def open_cell_count(round_id: str, cell_id: str) -> dict:
+    """开启某格的清点；同格重数会作废旧会话，旧清单晚到不能覆盖新清单。"""
+    return stocktake.open_count(round_id, cell_id)
+
+
+@app.post("/stocktake/rounds/{round_id}/sessions/{session_id}/submit")
+def submit_cell_count(round_id: str, session_id: str, payload: CountSubmit) -> dict:
+    """提交该格本次实际扫到的瓶号集合，空格交空清单。"""
+    return stocktake.submit_count(round_id, session_id, payload.scanned_bottles)
+
+
+@app.post("/stocktake/rounds/{round_id}/seal")
+def seal_stocktake_round(round_id: str) -> dict:
+    """整轮封存：一次性给出缺单/需重数格；全部有效时固化同点账面比对报告。"""
+    return stocktake.seal_round(round_id)
+
+
+@app.get("/stocktake/rounds/{round_id}/report")
+def get_stocktake_report(round_id: str) -> dict:
+    """查阅封存报告快照；重建场景后旧报告仍可查，结论不被后续操作改写。"""
+    return stocktake.get_report(round_id)
+
+
+@app.post("/stocktake/rounds/{round_id}/approve")
+def approve_stocktake_report(round_id: str) -> dict:
+    """管理员按报告一次批准整组账面更正；重复批准只返回原结案结果。"""
+    return stocktake.approve_report(round_id)

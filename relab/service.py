@@ -11,10 +11,15 @@
 from __future__ import annotations
 
 import sqlite3
-import uuid
-from datetime import datetime, timezone
 
 from . import database
+from .common import (  # noqa: F401  (ServiceError/OPEN_TRANSIT_STATUSES 供路由、测试复用)
+    OPEN_TRANSIT_STATUSES,
+    ServiceError,
+    log_event,
+    new_id,
+    now_ts,
+)
 from .rules import Violation, can_place_in_cell, check_layout, normalize_pair
 from .solver import (
     Move,
@@ -25,28 +30,19 @@ from .solver import (
     solve,
     validate_endpoints,
 )
-
-OPEN_TRANSIT_STATUSES = ("in_transit", "exception")
-
-
-class ServiceError(Exception):
-    def __init__(self, code: str, message: str, http_status: int = 409):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.http_status = http_status
+from .stocktake import bump_cells
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_ts()
 
 
 def _new_id(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+    return new_id(prefix)
 
 
 def _log(conn: sqlite3.Connection, kind: str, detail: str) -> None:
-    conn.execute("INSERT INTO events(ts, kind, detail) VALUES (?,?,?)", (_now(), kind, detail))
+    log_event(conn, kind, detail)
 
 
 # ---------------------------------------------------------------- 数据读取
@@ -191,8 +187,13 @@ def setup_scenario(payload) -> dict:
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('scenario_created_at', ?)", (_now(),)
         )
-        _log(conn, "scenario.setup", f"{len(bottle_ids)} 瓶 / {len(cell_ids)} 格")
-        return {"bottles": len(bottle_ids), "cells": len(cell_ids), "trays": len(trays)}
+        scenario_id = new_id("scn")
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('scenario_id', ?)", (scenario_id,)
+        )
+        _log(conn, "scenario.setup", f"{scenario_id} {len(bottle_ids)} 瓶 / {len(cell_ids)} 格")
+        return {"scenario_id": scenario_id, "bottles": len(bottle_ids),
+                "cells": len(cell_ids), "trays": len(trays)}
 
 
 # ---------------------------------------------------------------- 计划求解
@@ -377,6 +378,8 @@ def claim_next(plan_id: str | None = None) -> dict:
         conn.execute(
             "UPDATE plan_steps SET status='claimed', transit_id=? WHERE id=?", (transit_id, step["id"])
         )
+        # 盘点视角：来源格已落位瓶离开、目的格新增保留。
+        bump_cells(conn, {step["from_cell"], step["to_cell"]})
         _log(conn, "transit.claim", f"{transit_id} 瓶 {step['bottle_id']} {step['from_cell']}->{step['to_cell']}")
         return _transit_dict(
             conn.execute("SELECT * FROM transits WHERE id=?", (transit_id,)).fetchone(), step["step_no"]
@@ -453,6 +456,8 @@ def _confirm_locked(conn: sqlite3.Connection, transit: sqlite3.Row, dest: str) -
     conn.execute("UPDATE plan_steps SET status='done' WHERE id=?", (transit["step_id"],))
     _resolve_open_exception(conn, transit["id"])
     _complete_plan_if_done(conn, transit["plan_id"])
+    # 盘点视角：目的格落位、来源格保留消失。
+    bump_cells(conn, {dest, transit["from_cell"], transit["reserved_cell"]})
     _log(conn, "transit.confirm", f"{transit['id']} 瓶 {transit['bottle_id']} 落位 {dest}")
     return _terminal_result(conn, transit)
 
@@ -507,6 +512,8 @@ def return_transit(transit_id: str, note: str = "") -> dict:
             "UPDATE plan_steps SET status='pending', transit_id=NULL WHERE id=?", (transit["step_id"],)
         )
         _resolve_open_exception(conn, transit_id)
+        # 盘点视角：来源格重新落位、目的格保留撤销。
+        bump_cells(conn, {source, transit["reserved_cell"]})
         _log(conn, "transit.return", f"{transit_id} 瓶 {transit['bottle_id']} 退回 {source} 备注={note!r}")
         return {
             "transit_id": transit_id,
@@ -548,6 +555,8 @@ def report_actual_position(transit_id: str, actual_cell: str) -> dict:
                     (actual_cell, reason, exists["id"]),
                 )
             conn.execute("UPDATE transits SET status='exception', updated_at=? WHERE id=?", (_now(), transit_id))
+            # 盘点视角：异常报位改写涉及实际报位格与原保留格。
+            bump_cells(conn, {actual_cell, transit["reserved_cell"]})
             _log(conn, "transit.exception", f"{transit_id} 瓶 {bottle_id} 报位于 {actual_cell} 被拒：{reason}")
             # 先提交异常记录，再抛业务错误，避免回滚把异常一并撤销。
             database.commit_safepoint()
@@ -571,6 +580,8 @@ def report_actual_position(transit_id: str, actual_cell: str) -> dict:
             transit["plan_id"],
             f"瓶 {bottle_id} 实际落位于 {actual_cell}（非计划保留格 {transit['reserved_cell']}），余计划作废",
         )
+        # 盘点视角：实际格新增落位、保留格与来源格状态变化。
+        bump_cells(conn, {actual_cell, transit["reserved_cell"], transit["from_cell"]})
         _log(conn, "transit.report_legal", f"{transit_id} 瓶 {bottle_id} 实际落位 {actual_cell}，计划作废")
         return {
             "transit_id": transit_id,
@@ -620,6 +631,9 @@ def resolve_exception(transit_id: str, safe_cell: str) -> dict:
             (_now(), open_exc["id"]),
         )
         _void_plan(conn, transit["plan_id"], f"异常处置：瓶 {bottle_id} 登记于安全格 {safe_cell}，余计划作废")
+        # 盘点视角：结清时先前涉及的格（报位格、来源格、保留格）都算变动。
+        open_exc_cell = open_exc["reported_cell"]
+        bump_cells(conn, {safe_cell, open_exc_cell, transit["reserved_cell"], transit["from_cell"]})
         _log(conn, "exception.resolve", f"{open_exc['id']} 瓶 {bottle_id} -> {safe_cell}")
         return {
             "exception_id": open_exc["id"],
@@ -674,6 +688,8 @@ def patch_cell(cell_id: str, capacity: float | None, closed: bool | None) -> dic
             conn.execute("UPDATE cells SET closed=? WHERE id=?", (1 if closed else 0, cell_id))
         if capacity is not None:
             conn.execute("UPDATE cells SET capacity=? WHERE id=?", (new_capacity, cell_id))
+        # 盘点视角：柜格参数变化，该格清单必须重数。
+        bump_cells(conn, {cell_id})
         _log(conn, "cell.patch", f"{cell_id} capacity={new_capacity} closed={closed}")
         row = conn.execute("SELECT * FROM cells WHERE id=?", (cell_id,)).fetchone()
         return {"id": cell_id, "capacity": row["capacity"], "closed": bool(row["closed"])}
