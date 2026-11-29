@@ -106,6 +106,36 @@
   单列 `checked_out_scanned` 并阻止批准更正；领用/归还后涉及格已开启的
   清单须重数。未取消的待领单或尚未归还的瓶会阻止重建场景。
 
+## 发卷、分组练习与交卷
+
+培训师把正在使用的模拟柜发给多个学员组做同一道实操题。练习只涉及虚构
+道具和上面的现有模拟规则，**不读写真实化学信息**。
+
+- **发卷**（`POST /exercises`）：指定每只瓶最终应在的**普通格**。服务用与
+  迁位计划相同的规则引擎校验目标布局（容量、封闭、同格/同托盘隔离、中转格
+  空置），并在现场完全结清时进一步证明存在安全的单瓶迁位序列；校验通过才
+  生成题目编号。发卷**不改变现场任何业务状态**。
+- **开局快照**：发卷时把现场“当前场景”的在办业务整体复制为一份独立开局：
+  当时未完成的搬运与异常、已开或已封存的盘点轮与清单、待领与未归还的成套
+  单据、当前布局与格参数都在其中。开局必须能继续办理这些事项——学员可在
+  组内查到办理所需的全部编号与记录。其他场景的历史记录与**现场审计流水不
+  进入题目**。此后现场无论结清业务、继续迁位还是重建场景，快照都不变：
+  同一题新开的组仍从原开局开始。
+- **分组练习**（`POST /exercises/{id}/practices`，用题目编号 + 组号开练）：
+  同组重复开练返回已有练习。每个练习组把开局快照再复制成自己的一份数据，
+  因此不同组可并行，即使开局单据编号相同，一组办理后的记录、保留、盘点
+  状态与操作回执也只在本组生效。
+- **组内办理**：`/practices/{id}/...` 提供迁位、异常处置、逐格盲盘、成套
+  领还与相关查询，**完全复用现场实现与原业务行为**。练习是独立副本，不能
+  修改柜格参数、重建场景或写回现场；**直接调用原接口仍只操作现场**。
+- **交卷**（`POST /practices/{id}/submit`）：以本组**实际落位**逐瓶核对目标，
+  并要求没有未结的搬运或异常、待领预订单和未归还的瓶。未达成时返回
+  `unmet_items`，学员仍可继续办理；达成时登记通过并**锁定本组**，此后只能
+  查询、不能再办理业务，**重复交卷返回同一通过回执**。锁定与交卷在同一写
+  事务内完成：与交卷并发的办理要么先完成并纳入判定，要么因练习已锁定而被拒。
+- 题目、练习与通过回执全部持久化：**服务重启后仍可使用**，组内办理的进度
+  也从各自数据库文件恢复。
+
 ## 运行
 
 ```bash
@@ -115,6 +145,7 @@ RELAB_DB_PATH=./relab.db python3 -m uvicorn relab.main:app --port 8000
 python3 examples/api_demo.py          # 迁位流程端到端调用示例
 python3 examples/stocktake_demo.py    # 盘点保留 + 整组更正结案示例
 python3 examples/kit_demo.py          # 成套预订/领用/原格归还示例
+python3 examples/practice_demo.py     # 发卷 + 两组独立处理开局未结单据并交卷
 python3 -m pytest tests/ -q           # 测试套件
 ```
 
@@ -148,6 +179,19 @@ python3 -m pytest tests/ -q           # 测试套件
 | POST | `/kit-orders/{id}/cancel` | 取消未领用的预订单（幂等） |
 | POST | `/kit-orders/{id}/claim` | 领用：一次发齐；同请求号重放返回同一次发放结果 |
 | POST | `/kit-orders/{id}/returns` | 分批归还到原格；异单/已归还瓶整批拒绝；请求号幂等 |
+| POST | `/exercises` | 发卷：校验目标布局、生成题目编号、留取当前场景为开局 |
+| GET | `/exercises`、`/exercises/{id}` | 题目查询（目标布局、已开练组号） |
+| POST | `/exercises/{id}/practices` | 用题目编号 + 组号开练；同组重复开练返回已有练习 |
+| GET | `/exercises/{id}/practices`、`/practices/{id}` | 练习查询（状态、开局摘要、通过回执） |
+| GET | `/practices/{id}/layout` | 本组练习布局（与现场隔离） |
+| POST/GET | `/practices/{id}/plans`、`/plans/{plan_id}` | 组内求解与查询迁位计划 |
+| POST | `/practices/{id}/transits/claim-next`、`/{tid}/confirm`、`/return`、`/report-position` | 组内迁位与异常报位 |
+| GET | `/practices/{id}/transits`、`/exceptions` | 组内在途/异常查询 |
+| POST | `/practices/{id}/exceptions/{tid}/resolve` | 组内异常处置 |
+| POST/GET | `/practices/{id}/stocktake/rounds...` | 组内逐格盲盘、封存、报告与批准（与现场同构） |
+| POST/GET | `/practices/{id}/kit-orders...` | 组内成套预订、领用、归还 |
+| GET | `/practices/{id}/events` | 本组审计流水（不含现场流水） |
+| POST | `/practices/{id}/submit` | 交卷：未达成返回未满足项；达成登记通过并锁定；重复返回同一回执 |
 
 错误统一为 `{"error": {"code": ..., "message": ...}}`，
 常见 code：`invalid`(400)、`not_found`(404)、`conflict`(409)、`exception`(409)。
@@ -165,7 +209,12 @@ relab/
   service.py    事务化业务状态机（场景/计划/在途/异常/格参数）
   stocktake.py  逐格盲盘、封存报告、整组更正结案
   kit.py        成套预订、领用、原格归还与可兑现性匹配
+  practice.py   发卷、开局快照、分组练习隔离副本与交卷锁定
   main.py       FastAPI 路由
-tests/          单元、随机对照、端到端、重启持久化、盘点、预订领还测试
-examples/       接口调用示例（api_demo / stocktake_demo / kit_demo）
+tests/          单元、随机对照、端到端、重启持久化、盘点、预订领还、练习测试
+examples/       接口调用示例（api_demo / stocktake_demo / kit_demo / practice_demo）
 ```
+
+题目快照与各练习组数据库以独立 SQLite 文件保存在现场数据库同目录的
+`relab_blobs/` 下；现场数据库中的 `exercises`/`practices` 表只保存题目与
+练习登记，重建现场场景不会清除它们。

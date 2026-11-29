@@ -157,6 +157,17 @@ class KitReturnIn(BaseModel):
         return _validate_ids(v, "归还瓶号")
 
 
+# ---------- 练习（发卷 / 分组练习 / 交卷） ----------
+
+class ExerciseCreate(BaseModel):
+    # 目标布局：bottle_id -> cell_id，必须覆盖当前场景全部瓶，且只能落在普通格。
+    target: dict[str, str] = Field(...)
+
+
+class PracticeStartIn(BaseModel):
+    group_no: str = Field(..., min_length=1, description="学员组号")
+
+
 # ---------- 查询 ----------
 
 class BottleOut(BaseModel):

@@ -21,6 +21,66 @@ DEFAULT_DB_PATH = os.environ.get(
 # 进程内全局锁：所有对共享状态的读改写事务都必须持有。
 state_lock = threading.RLock()
 
+# 现场（主）数据库文件与连接。练习组使用各自独立的数据库文件，见
+# ``using_conn`` 上下文；同一时刻进程内只有一个连接被业务层使用。
+_base_conn: sqlite3.Connection | None = None
+
+
+def _open(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def base_conn() -> sqlite3.Connection:
+    """现场数据库连接（全局唯一，服务重启后从同一文件恢复）。"""
+    global _base_conn
+    with state_lock:
+        if _base_conn is None:
+            _base_conn = _open(_db_path)
+        else:
+            # 连接可能被测试/运维显式关闭；此时重新打开同一数据库文件。
+            try:
+                _base_conn.execute("SELECT 1")
+            except sqlite3.ProgrammingError:
+                _base_conn = _open(_db_path)
+        return _base_conn
+
+
+def open_db(db_path: str) -> sqlite3.Connection:
+    """打开（必要时新建）一个完整结构的独立数据库（题目快照 / 练习组副本）。"""
+    with state_lock:
+        return _open(db_path)
+
+
+@contextmanager
+def using_conn(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """把当前连接临时切换为 `conn`（练习组库），退出后恢复原连接。
+
+    业务层所有 ``get_conn()`` 调用因此作用在练习组自己的数据库文件上，
+    不需要感知“现场 / 练习”的差异。
+    """
+    global _conn
+    with state_lock:
+        previous = _conn
+        _conn = conn
+        try:
+            yield conn
+        finally:
+            _conn = previous
+
+
+def database_path() -> str:
+    """现场数据库文件路径。"""
+    return _db_path
+
+
+# 当前业务连接与现场数据库路径；``_conn`` 在 using_conn 期间指向练习库。
 _conn: sqlite3.Connection | None = None
 _db_path: str = DEFAULT_DB_PATH
 
@@ -217,11 +277,6 @@ CREATE TABLE IF NOT EXISTS kit_issues(
     UNIQUE(order_id, item_id)
 );
 
--- 同一只瓶同一时刻至多一条未归还发放（并发的兜底约束；正常流程由
--- 事务内匹配保证不会重复领出）。
-CREATE UNIQUE INDEX IF NOT EXISTS idx_kit_issues_out
-    ON kit_issues(bottle_id) WHERE status='out';
-
 -- 归还批次：同一订单内 request_no 唯一，用于幂等重放；批次记录瓶号集合，
 -- 同号不同集合即拒绝。
 CREATE TABLE IF NOT EXISTS kit_return_batches(
@@ -233,35 +288,63 @@ CREATE TABLE IF NOT EXISTS kit_return_batches(
     UNIQUE(order_id, request_no)
 );
 
+-- 同一只瓶同一时刻至多一条未归还发放（并发的兜底约束；正常流程由
+-- 事务内匹配保证不会重复领出）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kit_issues_out
+    ON kit_issues(bottle_id) WHERE status='out';
+
+-- 题目（发卷）：目标布局 + 发卷时点的场景快照。
+-- 只含当时当前场景的业务数据（不含现场审计流水与旧场景历史）。
+CREATE TABLE IF NOT EXISTS exercises(
+    id            TEXT PRIMARY KEY,
+    scenario_id   TEXT NOT NULL,
+    target_json   TEXT NOT NULL,
+    snapshot_name TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+-- 练习组：每个（题目, 组号）一条。练习数据同样在独立 SQLite 文件中，
+-- 开局为发卷快照的再复制；通过后 status='passed' 并保存交卷回执。
+-- 这两张表不参与 reset_database，重建现场场景后题目/练习/回执仍可查。
+CREATE TABLE IF NOT EXISTS practices(
+    id                 TEXT PRIMARY KEY,
+    exercise_id        TEXT NOT NULL REFERENCES exercises(id) ON DELETE RESTRICT,
+    group_no           TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK(status IN ('active','passed')),
+    db_name            TEXT NOT NULL,
+    start_summary_json TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    passed_at          TEXT,
+    pass_json          TEXT,
+    UNIQUE(exercise_id, group_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_stocktake_sessions_round
     ON stocktake_sessions(round_id, cell_id, superseded);
 CREATE INDEX IF NOT EXISTS idx_stocktake_reports_round ON stocktake_reports(round_id);
+CREATE INDEX IF NOT EXISTS idx_practices_exercise ON practices(exercise_id);
 """
 
 
 def configure(db_path: str) -> None:
     """配置数据库文件路径（必须在首次 get_conn 之前调用，主要用于测试）。"""
-    global _db_path, _conn
+    global _db_path, _conn, _base_conn
     with state_lock:
         if _conn is not None:
             _conn.close()
             _conn = None
+        if _base_conn is not None:
+            _base_conn.close()
+            _base_conn = None
         _db_path = db_path
 
 
 def get_conn() -> sqlite3.Connection:
-    """获取进程内共享连接（幂等）。"""
+    """当前业务连接；未切换时即现场连接（幂等）。"""
     global _conn
     with state_lock:
         if _conn is None:
-            conn = sqlite3.connect(_db_path, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(SCHEMA)
-            conn.commit()
-            _conn = conn
+            _conn = base_conn()
         return _conn
 
 
@@ -296,13 +379,114 @@ def reset_database() -> None:
 
     盘点相关表（stocktake_*）刻意不清空：重建后旧封存报告仍可事后查阅，
     旧轮通过 scenario_id 与新场景隔离，业务层拒绝把旧清单/未批准报告
-    用到新场景。
+    用到新场景。题目与练习登记表（exercises/practices）同理保留：
+    发卷后即使现场场景被重建，已发题目与该题下的练习不受影响。
+    返回被清空的数据表名列表（供快照只复制这些表）。
     """
     conn = get_conn()
-    for table in (
+    tables = (
         "events", "exceptions", "transits", "plan_steps", "plans",
         "kit_return_batches", "kit_issues", "kit_order_items", "kit_orders",
         "placements", "incompatible_pairs", "cell_trays", "cells", "bottles", "meta",
         "cell_state_versions",
-    ):
+    )
+    for table in tables:
         conn.execute(f"DELETE FROM {table}")
+    return list(tables)
+
+
+# 发卷快照/练习开局需要携带的“当前场景”业务数据表。刻意不含现场审计
+# 流水（events）与不属于当前场景的旧盘点轮/旧报告：题目只保留当时场景的
+# 在办业务（未完成搬运与异常、已开或已封存的盘点、待领与未归还的单据）。
+SNAPSHOT_TABLES = (
+    "bottles", "cells", "cell_trays", "incompatible_pairs", "placements",
+    "plans", "plan_steps", "transits", "exceptions",
+    "kit_orders", "kit_order_items", "kit_issues", "kit_return_batches",
+    "stocktake_rounds", "stocktake_reports", "cell_state_versions",
+)
+
+# 这些表按 scenario_id 过滤，只复制当前场景的行（旧场景历史不进入题目）。
+_SCENARIO_SCOPED_TABLES = frozenset({"stocktake_rounds", "stocktake_reports"})
+
+# 快照需要的列（排除 AUTOINCREMENT 的 rowid 列，保留逻辑主键与外键关系）。
+_SNAPSHOT_COLUMNS = {
+    "bottles": ("id", "category", "volume"),
+    "cells": ("id", "capacity", "is_transit", "closed"),
+    "cell_trays": ("cell_id", "tray_id"),
+    "incompatible_pairs": ("category_a", "category_b"),
+    "placements": ("bottle_id", "cell_id"),
+    "plans": ("id", "status", "reason", "node_count", "created_at"),
+    "plan_steps": ("id", "plan_id", "step_no", "bottle_id", "from_cell", "to_cell", "status", "transit_id"),
+    "transits": ("id", "plan_id", "step_id", "bottle_id", "from_cell", "reserved_cell",
+                 "reserved_tray", "status", "claimed_at", "updated_at"),
+    "exceptions": ("id", "transit_id", "bottle_id", "reported_cell", "reason", "status",
+                   "created_at", "resolved_at"),
+    "kit_orders": ("id", "status", "claim_request_no", "created_at", "claimed_at", "cancelled_at"),
+    "kit_order_items": ("id", "order_id", "item_no", "categories"),
+    "kit_issues": ("id", "order_id", "item_id", "bottle_id", "origin_cell", "status",
+                   "issued_at", "returned_at"),
+    "kit_return_batches": ("id", "order_id", "request_no", "bottles", "created_at"),
+    "stocktake_rounds": ("id", "scenario_id", "status", "created_at", "sealed_at", "approved_at"),
+    "stocktake_sessions": ("id", "round_id", "cell_id", "baseline_version", "submitted",
+                           "scanned_bottles", "superseded", "opened_at", "submitted_at"),
+    "stocktake_cell_changes": ("round_id", "cell_id", "version"),
+    "stocktake_reports": ("id", "round_id", "scenario_id", "sealed_at", "report_json", "approval_json"),
+    "cell_state_versions": ("cell_id", "version"),
+}
+
+
+def export_scenario(dst: sqlite3.Connection) -> None:
+    """把当前连接里的“当前场景”业务数据复制到 `dst` 快照库。
+
+    只复制 SNAPSHOT_TABLES（不含现场审计流水、不含重建前旧场景的盘点历史），
+    并显式写入 event_seq（复制时点的现场审计流水最大序号，作为该快照
+    “现场流水起点”的边界，后续快照/练习的审计沿用同一单调序号空间）。
+    调用方须在事务内使用。
+    """
+    src = get_conn()
+    # 场景标识等元数据随快照带走，练习组里的盘点/格变动逻辑因此能识别场景。
+    for key in ("scenario_id", "scenario_created_at"):
+        row = src.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if row is not None:
+            dst.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", (key, row["value"])
+            )
+    sid_row = src.execute("SELECT value FROM meta WHERE key='scenario_id'").fetchone()
+    sid = sid_row["value"] if sid_row else ""
+    for table in SNAPSHOT_TABLES:
+        cols = _SNAPSHOT_COLUMNS[table]
+        col_sql = ", ".join(cols)
+        placeholders = ", ".join("?" for _ in cols)
+        if table in _SCENARIO_SCOPED_TABLES:
+            # 盘点轮/报告属于具体场景：只带当前场景的，旧场景历史不进入题目。
+            rows = src.execute(f"SELECT {col_sql} FROM {table} WHERE scenario_id=?", (sid,)).fetchall()
+        else:
+            rows = src.execute(f"SELECT {col_sql} FROM {table}").fetchall()
+        for row in rows:
+            dst.execute(
+                f"INSERT INTO {table}({col_sql}) VALUES ({placeholders})",
+                tuple(row[c] for c in cols),
+            )
+    # 当前场景各盘点轮（含已封存）的逐格清单与变动序号：开局的盘点可直接续办。
+    round_ids = [r["id"] for r in src.execute(
+        "SELECT id FROM stocktake_rounds WHERE scenario_id=?", (sid,)
+    ).fetchall()]
+    if round_ids:
+        marks = ",".join("?" for _ in round_ids)
+        for table in ("stocktake_sessions", "stocktake_cell_changes"):
+            cols = _SNAPSHOT_COLUMNS[table]
+            col_sql = ", ".join(cols)
+            placeholders = ", ".join("?" for _ in cols)
+            for row in src.execute(
+                f"SELECT {col_sql} FROM {table} WHERE round_id IN ({marks})", round_ids
+            ).fetchall():
+                dst.execute(
+                    f"INSERT INTO {table}({col_sql}) VALUES ({placeholders})",
+                    tuple(row[c] for c in cols),
+                )
+    # 审计序号边界：快照里的 events 从边界之后开始编号。
+    boundary = src.execute("SELECT COALESCE(MAX(id), 0) AS n FROM events").fetchone()["n"]
+    dst.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('event_seq', ?)", (str(boundary),)
+    )
+    dst.commit()

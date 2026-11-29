@@ -23,9 +23,23 @@ def new_id(prefix: str) -> str:
 
 
 def log_event(conn: sqlite3.Connection, kind: str, detail: str) -> None:
+    """写一条审计事件。
+
+    现场库使用普通的自增 id；题目快照/练习组沿用发卷时接续的 event_seq
+    起点，使各组的审计 id 与现场、彼此之间都不重叠，逐组独立可追溯。
+    """
+    bound = conn.execute("SELECT value FROM meta WHERE key='event_seq'").fetchone()
+    if bound is None:
+        conn.execute(
+            "INSERT INTO events(ts, kind, detail) VALUES (?,?,?)",
+            (now_ts(), kind, detail),
+        )
+        return
+    seq = int(bound["value"]) + 1
+    conn.execute("UPDATE meta SET value=? WHERE key='event_seq'", (str(seq),))
     conn.execute(
-        "INSERT INTO events(ts, kind, detail) VALUES (?,?,?)",
-        (now_ts(), kind, detail),
+        "INSERT INTO events(id, ts, kind, detail) VALUES (?,?,?,?)",
+        (seq, now_ts(), kind, detail),
     )
 
 

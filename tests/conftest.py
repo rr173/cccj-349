@@ -1,5 +1,6 @@
 """pytest 公共夹具：每个测试使用独立临时数据库与 TestClient。"""
 import os
+import shutil
 import tempfile
 
 import pytest
@@ -11,9 +12,9 @@ from relab.main import app
 
 @pytest.fixture()
 def client():
-    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-    tmp.close()
-    database.configure(tmp.name)
+    tmpdir = tempfile.mkdtemp(prefix="relab-test-")
+    db_path = os.path.join(tmpdir, "relab.db")
+    database.configure(db_path)
     # 触发建表。
     database.get_conn()
     with TestClient(app) as c:
@@ -21,10 +22,8 @@ def client():
     database.get_conn().close()
     # 重置全局连接，避免下一个测试复用已关闭句柄。
     database._conn = None  # noqa: SLF001
-    for suffix in ("", "-wal", "-shm"):
-        path = tmp.name + suffix
-        if os.path.exists(path):
-            os.remove(path)
+    database._base_conn = None  # noqa: SLF001
+    shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def scenario_payload(**overrides):
